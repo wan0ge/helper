@@ -227,10 +227,13 @@ get_upstream_info() {
   fi
 
   # API 失败时回退用 ls-remote 只拿版本号（带代理回退）
+  # 只纳入语义化版本标签，排除 delete 等非版本 tag：
+  # 字母开头的引用经 sort -V 会排在数字之后，tail -1 会误取为最新版本
   if [ -z "$UPSTREAM_VER" ]; then
     UPSTREAM_VER=$(git_ls_remote_with_proxy --tags https://github.com/bangumi-data/bangumi-data.git \
       | grep -v '\^{}' | awk '{print $2}' \
-      | sed 's|refs/tags/v||' | sort -V | tail -1)
+      | sed -E 's|^refs/tags/v?||' \
+      | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
   fi
 
   # 兜底
