@@ -4,8 +4,8 @@
 # 自动同步 upstream 并补全 season_id / video_sn，最后 git push
 #
 # Token 读取顺序：--token 参数 > 环境变量 GITHUB_TOKEN
-#   > 配置文件中 GITHUB_TOKEN_FILE 指向的文件 > git credential store
-# 文件路径在 auto-sync.conf 中配置，建议权限 600。
+#   > GITHUB_TOKEN_FILE 指向的文件；公共代理层的写操作另可由 git credential store 供给。
+# GITHUB_TOKEN_FILE 在 auto-sync.conf 中配置，建议权限 600。
 # --token 参数会留在 shell 历史里，仅用于测试。
 #
 # 用法：
@@ -15,7 +15,7 @@
 #   sh auto-sync.sh --test-commit    # 创建测试提交
 #   sh auto-sync.sh --test-full      # 测试完整流程
 #   sh auto-sync.sh --publish        # 本机 npm publish
-#   sh auto-sync.sh --dry-run        # 只检测，不修改
+#   sh auto-sync.sh --dry-run        # 上游同步照常进行，补全只检测不写入数据
 #
 # cron 示例：
 #   0 3 * * * sh /root/bangumi-data/helper/auto-sync.sh >> /root/bangumi-data/auto-sync.log 2>&1
@@ -26,11 +26,24 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HELPER_DIR="$SCRIPT_DIR"
-BANGUMI_DATA_DIR="$(cd "$SCRIPT_DIR/../bangumi-data" 2>/dev/null && pwd || echo "$SCRIPT_DIR/../bangumi-data")"
+BANGUMI_DATA_DIR="../bangumi-data"
+STATS_FILE="/tmp/auto-sync-stats.json"
 LOG_PREFIX="[auto-sync $(date '+%Y-%m-%d %H:%M:%S')]"
 
-# Token：环境变量或命令行参数可先于配置文件提供
-GITHUB_TOKEN=""
+# 相对路径以脚本所在目录为基准，绝对路径原样使用
+resolve_path() {
+  case "$1" in
+    /* | [A-Za-z]:/*) printf '%s\n' "$1" ;;
+    *)
+      local p="$SCRIPT_DIR/$1"
+      (cd "$p" 2>/dev/null && pwd) || printf '%s\n' "$p"
+      ;;
+  esac
+}
+
+# 环境变量与命令行参数先于配置文件提供；配置文件不承载 token 值
+GITHUB_TOKEN_ENV="${GITHUB_TOKEN:-}"
+GITHUB_TOKEN_FROM_ARG=0
 
 # ── 配置加载 ─────────────────────────────────────────────────────────
 #
@@ -71,15 +84,43 @@ CONFIG_FILE="${AUTO_SYNC_CONFIG:-$SCRIPT_DIR/auto-sync.conf}"
 CONFIG_EXAMPLE="$(dirname "$CONFIG_FILE")/auto-sync.conf.example"
 if [ ! -f "$CONFIG_FILE" ]; then
   if [ -f "$CONFIG_EXAMPLE" ]; then
-    cp "$CONFIG_EXAMPLE" "$CONFIG_FILE"
-    echo "$LOG_PREFIX: 已生成配置文件 $CONFIG_FILE，请填写其中的环境相关值后重新运行。" >&2
+    # 生成时去除回车，避免 Windows 换行在 sh 下破坏配置行
+    if tr -d '\r' < "$CONFIG_EXAMPLE" > "$CONFIG_FILE" 2>/dev/null; then
+      echo "$LOG_PREFIX: 已生成配置文件 $CONFIG_FILE，请填写其中的环境相关值后重新运行。" >&2
+    else
+      echo "$LOG_PREFIX ERROR: 无法写入配置文件 $CONFIG_FILE。" >&2
+    fi
   else
     echo "$LOG_PREFIX ERROR: 配置文件 $CONFIG_FILE 与示例 $CONFIG_EXAMPLE 均不存在。" >&2
   fi
   exit 1
 fi
-# shellcheck source=auto-sync.conf
-. "$CONFIG_FILE"
+
+# 配置可能由 Windows 编辑器写入 CRLF；按字节数判断，去除回车后再加载
+CONFIG_BYTES=$(wc -c < "$CONFIG_FILE" 2>/dev/null | tr -d ' ')
+CONFIG_BYTES_LF=$(tr -d '\r' < "$CONFIG_FILE" 2>/dev/null | wc -c | tr -d ' ')
+if [ -n "$CONFIG_BYTES" ] && [ "$CONFIG_BYTES" != "$CONFIG_BYTES_LF" ]; then
+  CONFIG_SOURCE="${TMPDIR:-/tmp}/auto-sync-conf.$$"
+  if (umask 077; tr -d '\r' < "$CONFIG_FILE" > "$CONFIG_SOURCE") 2>/dev/null; then
+    # shellcheck source=auto-sync.conf
+    . "$CONFIG_SOURCE"
+    rm -f "$CONFIG_SOURCE"
+  else
+    # shellcheck source=auto-sync.conf
+    . "$CONFIG_FILE"
+  fi
+else
+  # shellcheck source=auto-sync.conf
+  . "$CONFIG_FILE"
+fi
+
+GITHUB_TOKEN="$GITHUB_TOKEN_ENV"
+if [ -n "$GITHUB_TOKEN_FILE" ]; then
+  GITHUB_TOKEN_FILE=$(resolve_path "$GITHUB_TOKEN_FILE")
+fi
+BANGUMI_DATA_DIR=$(resolve_path "$BANGUMI_DATA_DIR")
+STATS_FILE=$(resolve_path "$STATS_FILE")
+GUARD_STATE_FILE=$(resolve_path "$GUARD_STATE_FILE")
 
 # 派生反代地址：上游路径确定后统一拼接，配置里只需提供路径片段
 WRITE_PROXY="${NETLIFY_PROXY}${WRITE_PROXY_PATH}"
@@ -92,6 +133,13 @@ FORCE=0
 FORCE_PUSH=0
 TEST_COMMIT=0
 TEST_FULL=0
+
+# 守卫判定结果，推送阶段据此补推遗留提交
+GUARD_SKIP=0
+GUARD_PENDING_PUSH=0
+GUARD_CURRENT_COMMIT=""
+GUARD_SYNCED_COMMIT=""
+GUARD_RECORD_STATE=1
 
 # ── 参数解析 ─────────────────────────────────────────────────────────────
 
@@ -107,6 +155,7 @@ while [ $# -gt 0 ]; do
       shift
       if [ -n "$1" ] && ! echo "$1" | grep -q "^-"; then
         GITHUB_TOKEN="$1"
+        GITHUB_TOKEN_FROM_ARG=1
         echo "$LOG_PREFIX WARNING: --token 参数会将 token 留在 shell 历史里，建议使用 ~/.github_token 文件。" >&2
         shift
       fi
@@ -129,6 +178,7 @@ while [ $# -gt 0 ]; do
     *)  # 位置参数当作 token
       if [ -z "$GITHUB_TOKEN" ] && echo "$1" | grep -q "^ghp_"; then
         GITHUB_TOKEN="$1"
+        GITHUB_TOKEN_FROM_ARG=1
         echo "$LOG_PREFIX WARNING: 位置参数传 token 会留在 shell 历史里，建议使用 ~/.github_token 文件。" >&2
       fi
       shift
@@ -136,11 +186,14 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# ── Token 读取（优先级：文件 > 环境变量 > git credential store > 参数） ──
+# ── Token 读取（优先级：参数 > 环境变量 > GITHUB_TOKEN_FILE） ──────────
 
 if [ -n "$GITHUB_TOKEN" ]; then
-  # 命令行参数传入的 token（已设置，跳过文件读取）
-  GITHUB_TOKEN_SRC="命令行参数（不建议）"
+  if [ "$GITHUB_TOKEN_FROM_ARG" = "1" ]; then
+    GITHUB_TOKEN_SRC="命令行参数（不建议）"
+  else
+    GITHUB_TOKEN_SRC="环境变量 GITHUB_TOKEN"
+  fi
 elif [ -n "$GITHUB_TOKEN_FILE" ] && [ -f "$GITHUB_TOKEN_FILE" ]; then
   GITHUB_TOKEN="$(cat "$GITHUB_TOKEN_FILE" | tr -d ' \n\r')"
   GITHUB_TOKEN_SRC="$GITHUB_TOKEN_FILE 文件"
@@ -165,12 +218,11 @@ if [ "$TEST_FULL" = "1" ]; then
   DO_PUBLISH=1
 fi
 
-STATS_FILE="/tmp/auto-sync-stats.json"
-
 # ── 工具函数 ─────────────────────────────────────────────────────────────
 
+# 诊断信息走 stderr，stdout 留给 curl_github 与 git_ls_remote_with_proxy 的数据输出
 log() {
-  echo "$LOG_PREFIX $1"
+  echo "$LOG_PREFIX $1" >&2
 }
 
 get_cst_time() {
@@ -183,22 +235,31 @@ get_upstream_info() {
   # 通过 GitHub API 获取最新 tag（匿名，无 rate limit 问题）
   # 使用 curl_github 带代理回退，避免路由器上直连 api.github.com 不通
   local api_out
-  api_out=$(curl_github "https://api.github.com/repos/bangumi-data/bangumi-data/tags?per_page=1" 10 || echo "[]")
+  api_out=$(curl_github "${API_PROXY_PREFIX}/tags?per_page=10" 10 || echo "[]")
 
-  # 解析 tag_name 和 commit 的 created_at
-  # 用环境变量传参，避免 bash 变量嵌进 JS 字符串导致语法错误
-  UPSTREAM_VER=$(echo "$api_out" | node -e "
+  # 一次解析同时给出版本号与 commit 详情地址。
+  # API 顺序按创建时间排列，不能据此认定最大版本，需在语义化版本中取最大值。
+  # 从标准输入读取 JSON，不依赖平台特定的设备路径
+  local tag_info
+  tag_info=$(echo "$api_out" | node -e "
     let d=[];
-    try { d=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8').trim()||'[]'); } catch(e){}
-    if(d[0] && d[0].name) console.log(d[0].name.replace(/^v/,''));
+    try { d=JSON.parse(require('fs').readFileSync(0,'utf8').trim()||'[]'); } catch(e){}
+    if (!Array.isArray(d)) d=[];
+    const vs = d.map(x => x && x.name ? String(x.name).replace(/^v/,'') : '')
+                .filter(v => /^\d+\.\d+\.\d+$/.test(v));
+    vs.sort((a, b) => {
+      const pa = a.split('.').map(Number), pb = b.split('.').map(Number);
+      for (let i = 0; i < 3; i++) { if (pa[i] !== pb[i]) return pa[i] - pb[i]; }
+      return 0;
+    });
+    const ver = vs.length ? vs[vs.length - 1] : '';
+    const t = d.find(x => x && String(x.name || '').replace(/^v/,'') === ver);
+    console.log(ver);
+    console.log(t && t.commit && t.commit.url ? t.commit.url : '');
   " 2>/dev/null)
-
+  UPSTREAM_VER=$(printf '%s\n' "$tag_info" | sed -n '1p')
   local commit_url
-  commit_url=$(echo "$api_out" | node -e "
-    let d=[];
-    try { d=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8').trim()||'[]'); } catch(e){}
-    if(d[0] && d[0].commit && d[0].commit.url) console.log(d[0].commit.url);
-  " 2>/dev/null)
+  commit_url=$(printf '%s\n' "$tag_info" | sed -n '2p')
 
   UPSTREAM_TAG_DT=""
   UPSTREAM_TAG_DT_CST=""
@@ -208,7 +269,7 @@ get_upstream_info() {
     commit_out=$(curl_github "$commit_url" 10 || echo "{}")
     UPSTREAM_TAG_DT=$(echo "$commit_out" | node -e "
       let d={};
-      try { d=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8').trim()||'{}'); } catch(e){}
+      try { d=JSON.parse(require('fs').readFileSync(0,'utf8').trim()||'{}'); } catch(e){}
       if(d.committer && d.committer.date) console.log(d.committer.date);
       else if(d.commit && d.commit.committer && d.commit.committer.date) console.log(d.commit.committer.date);
     " 2>/dev/null)
@@ -221,17 +282,18 @@ get_upstream_info() {
 
   # API 失败时回退用 ls-remote 只拿版本号（带代理回退）
   # 只纳入语义化版本标签，排除 delete 等非版本 tag：
-  # 字母开头的引用经 sort -V 会排在数字之后，tail -1 会误取为最新版本
+  # 字母开头的引用经 sort -V 会排在数字之后，tail -1 会误取该引用为版本号
   if [ -z "$UPSTREAM_VER" ]; then
-    UPSTREAM_VER=$(git_ls_remote_with_proxy --tags https://github.com/bangumi-data/bangumi-data.git \
+    UPSTREAM_VER=$(git_ls_remote_with_proxy --tags "$UPSTREAM_BANGUMI_DATA" \
       | grep -v '\^{}' | awk '{print $2}' \
       | sed -E 's|^refs/tags/v?||' \
       | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
   fi
 
-  # 兜底
-  [ -z "$UPSTREAM_VER" ] && UPSTREAM_VER="0.3.208"
-  [ -z "$UPSTREAM_TAG_DT_CST" ] && UPSTREAM_TAG_DT_CST="未知时间"
+  # 取不到版本时保持为空，由调用方决定跳过发布
+  if [ -z "$UPSTREAM_TAG_DT_CST" ]; then
+    UPSTREAM_TAG_DT_CST="未知时间"
+  fi
 }
 
 # 计算下一个发布版本号
@@ -244,20 +306,19 @@ get_upstream_info() {
 #   上游未变（up == curUpstreamPatch）→ 内部修订 +1：
 #     示例：cur=0.3.21700, up=0.3.217 → 0.3.21701
 #   上游 major/minor 升级 → 跟随上游，内部重置：
-#     示例：cur=0.3.21705, up=0.4.0 → 0.4.000
+#     示例：cur=0.3.21705, up=0.4.0 → 0.4.0
 #
 # 参数：$1=CUR_VER（当前版本字符串），$2=UP_VER（上游版本字符串）
-# 用环境变量传参，避免 bash 变量嵌进 JS 导致语法错误
+# 以命令前置赋值把版本传入环境变量，避免把 shell 变量嵌进 JS 字符串
 calc_next_version() {
-  CUR_VER="$1"
-  UP_VER="$2"
-  node -e "
+  CUR_VER="$1" UP_VER="$2" node -e "
     const cur_raw = process.env.CUR_VER;
     const up_str  = process.env.UP_VER;
 
     function parseVer(s) {
-      const m = String(s || '').match(/^(\d+)\.(\d+)\.(\d+)/);
-      if (!m) return [0, 3, 200];
+      const m = String(s || '').trim().match(/^(\d+)\.(\d+)\.(\d+)$/);
+      // 版本号不合法时直接失败，由调用方跳过发布，避免发布错误版本
+      if (!m) { console.error('invalid version: ' + s); process.exit(1); }
       return [Number(m[1]), Number(m[2]), Number(m[3])];
     }
 
@@ -281,14 +342,14 @@ calc_next_version() {
     }
 
     console.log(next.join('.'));
-  " 2>/dev/null || echo "0.3.200"
+  " 2>/dev/null
 }
 
 send_dingtalk_notification() {
   local title="$1"
   local message="$2"
 
-  if [ "$ENABLE_DINGTALK_NOTIFY" -ne 1 ]; then return 0; fi
+  if [ "$ENABLE_DINGTALK_NOTIFY" != "1" ]; then return 0; fi
   if ! command -v curl >/dev/null 2>&1; then
     log "警告: curl 不可用，无法发送钉钉通知。"
     return 1
@@ -629,20 +690,74 @@ git_ls_remote_with_proxy() {
 # 照常重跑。显式运行模式（--force / --force-push / --test-* / --publish /
 # --dry-run）不走守卫，各自按原有语义执行。
 
-# 计算 skip-list 内容指纹；文件不存在时返回固定空指纹
+# 计算 skip-list 内容指纹；文件不存在时返回固定空指纹。
+# 以 git 的对象哈希作为内容摘要，脚本本身已依赖 git，不额外要求 cksum。
 skip_list_fingerprint() {
   local f="$HELPER_DIR/skip-list.json"
-  if [ -f "$f" ]; then
-    cksum "$f" 2>/dev/null | awk '{print $1 "-" $2}'
-  else
+  if [ ! -f "$f" ]; then
     echo "absent"
+    return 0
   fi
+  local fp
+  fp=$(git -C "$HELPER_DIR" hash-object --no-filters -- "$f" 2>/dev/null)
+  if [ -z "$fp" ]; then
+    fp="size-$(wc -c < "$f" 2>/dev/null | tr -d ' ')"
+  fi
+  printf '%s\n' "$fp"
 }
 
-# 读取上游 master 的提交 SHA（复用代理链路）
+# skip-list 存在已到期的条目时返回 0。
+# 到期条目需要在扫描中释放并重试，守卫不能把它一起跳过。
+skip_list_has_expired() {
+  local f="$HELPER_DIR/skip-list.json"
+  [ -f "$f" ] || return 1
+  SKIP_PATH="$f" node -e "
+    const fs = require('fs');
+    let d = {};
+    try { d = JSON.parse(fs.readFileSync(process.env.SKIP_PATH, 'utf8')); } catch (e) { process.exit(1); }
+    const now = Date.now();
+    for (const type of Object.keys(d || {})) {
+      const group = d[type];
+      if (!group || typeof group !== 'object') continue;
+      for (const id of Object.keys(group)) {
+        const entry = group[id];
+        if (entry && entry.skipUntil && Date.parse(entry.skipUntil) <= now) process.exit(0);
+      }
+    }
+    process.exit(1);
+  "
+}
+
+# 读取指定仓库 master 的提交 SHA（复用代理链路）
+remote_commit_sha() {
+  git_ls_remote_with_proxy "$1" master 2>/dev/null | awk 'NR==1 {print $1}'
+}
+
+# 读取上游 bangumi-data master 的提交 SHA
 upstream_commit_sha() {
-  git_ls_remote_with_proxy "$UPSTREAM_BANGUMI_DATA" master 2>/dev/null \
-    | awk 'NR==1 {print $1}'
+  remote_commit_sha "$UPSTREAM_BANGUMI_DATA"
+}
+
+# 判断本轮 fetch 得到的上游提交是否已进入本地历史。
+# merge 未完成时，上游 SHA 不能记为已补全，否则后续轮次会跳过该提交的数据。
+upstream_is_merged() {
+  local repo_path="$1"
+  git -C "$repo_path" rev-parse -q --verify FETCH_HEAD >/dev/null 2>&1 || return 1
+  git -C "$repo_path" merge-base --is-ancestor FETCH_HEAD HEAD 2>/dev/null
+}
+
+# 判断本地 HEAD 与自有远端 master 是否一致。
+# 推送使用仓库 URL 而非 remote 别名，Git 不会维护 origin/master 跟踪引用，
+# 因此以远端实际 SHA 作为依据。远端 SHA 取不到时按待推送处理。
+has_unpushed_commits() {
+  local repo_path="$1"
+  local remote_url="$2"
+  local local_sha remote_sha
+
+  local_sha=$(git -C "$repo_path" rev-parse HEAD 2>/dev/null) || return 0
+  remote_sha=$(remote_commit_sha "$remote_url")
+  [ -n "$remote_sha" ] || return 0
+  [ "$local_sha" != "$remote_sha" ]
 }
 
 # 状态文件格式：两行，第一行为 commit SHA，第二行为 skip-list 指纹
@@ -650,20 +765,70 @@ guard_state_read() {
   GUARD_LAST_COMMIT=""
   GUARD_LAST_FINGERPRINT=""
   if [ -f "$GUARD_STATE_FILE" ]; then
-    GUARD_LAST_COMMIT="$(sed -n '1p' "$GUARD_STATE_FILE" 2>/dev/null)"
-    GUARD_LAST_FINGERPRINT="$(sed -n '2p' "$GUARD_STATE_FILE" 2>/dev/null)"
+    GUARD_LAST_COMMIT="$(sed -n '1p' "$GUARD_STATE_FILE" 2>/dev/null | tr -d '\r')"
+    GUARD_LAST_FINGERPRINT="$(sed -n '2p' "$GUARD_STATE_FILE" 2>/dev/null | tr -d '\r')"
   fi
 }
 
 guard_state_write() {
   local commit="$1"
   local fingerprint="$2"
+  local dir
+  dir=$(dirname "$GUARD_STATE_FILE")
+  # 状态文件位于自定义子目录时，目录不存在会让写入静默失败
+  [ -d "$dir" ] || mkdir -p "$dir" 2>/dev/null || true
   printf '%s\n%s\n' "$commit" "$fingerprint" > "$GUARD_STATE_FILE" 2>/dev/null || true
+}
+
+# 读取补全失败总数。
+# 补全成功且没有缺失项时不会生成统计文件，按 0 失败处理；
+# 统计文件存在但不可解析时返回 -1，交由调用方保守处理。
+fill_failure_count() {
+  if [ ! -f "$STATS_FILE" ]; then
+    echo "0"
+    return 0
+  fi
+  local n
+  n=$(STATS_PATH="$STATS_FILE" node -e "
+    let s={};
+    try { s=require(process.env.STATS_PATH); } catch(e){ console.log(-1); process.exit(0); }
+    console.log(Number(s.season_id_failed||0)+Number(s.video_sn_failed||0)+Number(s.related_failed||0));
+  " 2>/dev/null)
+  case "$n" in
+    '' | *[!0-9]*) echo "-1" ;;
+    *) echo "$n" ;;
+  esac
+}
+
+# 补全存在失败项时保留旧状态，下一轮继续重试；全部成功才记录本轮进度
+guard_should_record_state() {
+  [ "$GUARD_RECORD_STATE" = "1" ] \
+    && [ -n "$GUARD_SYNCED_COMMIT" ] \
+    && [ "$(fill_failure_count)" = "0" ]
 }
 
 # 判定是否跳过补全。结果写入 GUARD_SKIP（0=执行补全，1=跳过）
 decide_guard() {
   GUARD_SKIP=0
+  GUARD_PENDING_PUSH=0
+  GUARD_RECORD_STATE=1
+  # GUARD_CURRENT_COMMIT：远端当前 master，用于判定是否需要补全
+  # GUARD_SYNCED_COMMIT：本轮实际合入本地历史的上游提交，用于写入状态
+  GUARD_CURRENT_COMMIT=$(upstream_commit_sha)
+  GUARD_SYNCED_COMMIT=""
+  if [ "${UPSTREAM_FETCH_OK:-1}" = "1" ] && [ "${UPSTREAM_SYNC_OK:-1}" = "1" ]; then
+    GUARD_SYNCED_COMMIT=$(git -C "$BANGUMI_DATA_DIR" rev-parse -q --verify FETCH_HEAD 2>/dev/null)
+  fi
+
+  if has_unpushed_commits "$BANGUMI_DATA_DIR" "$ORIGIN_BANGUMI_DATA" \
+     || has_unpushed_commits "$HELPER_DIR" "$ORIGIN_HELPER"; then
+    GUARD_PENDING_PUSH=1
+  fi
+  # 未同步上游或上游提交未合入时，上游 SHA 不能代表本地数据所基于的提交
+  if [ "$FORCE" = "1" ] || [ "${UPSTREAM_FETCH_OK:-1}" = "0" ] \
+     || [ "${UPSTREAM_SYNC_OK:-1}" = "0" ]; then
+    GUARD_RECORD_STATE=0
+  fi
 
   if [ "$ENABLE_COMMIT_GUARD" != "1" ]; then
     log "提交守卫已在配置中关闭。"
@@ -683,39 +848,56 @@ decide_guard() {
     return 0
   fi
 
-  # 本地有未提交的数据改动：必须完成本轮提交流程
-  cd "$BANGUMI_DATA_DIR"
-  if ! git diff --quiet data/ 2>/dev/null || ! git diff --cached --quiet data/ 2>/dev/null; then
-    log "本地数据有未提交改动，执行补全。"
-    cd "$HELPER_DIR"
+  if [ "$GUARD_PENDING_PUSH" = "1" ]; then
+    log "存在本地未推送提交，执行补全与推送。"
     return 0
   fi
-  # 本轮上游同步产生的本地提交需要走完推送阶段，不能在此结束
-  if [ -n "$(git log --oneline origin/master..HEAD 2>/dev/null)" ]; then
-    log "bangumi-data 有本地未推送提交，执行补全。"
+
+  # 数据目录缺失时不能跳过，否则补全永远不会运行也不会报错
+  if [ ! -d "$BANGUMI_DATA_DIR/data/items" ]; then
+    log "数据目录不存在，执行补全以报告错误。"
+    return 0
+  fi
+
+  # 本地有未提交的数据改动（含未跟踪文件）：必须完成本轮提交流程
+  cd "$BANGUMI_DATA_DIR"
+  if [ -n "$(git status --porcelain -- data/ 2>/dev/null)" ]; then
+    log "本地数据有未提交改动，执行补全。"
     cd "$HELPER_DIR"
     return 0
   fi
   cd "$HELPER_DIR"
 
-  # helper 仓库有未推送提交（上游同步或上次推送失败遗留）时同样不能跳过
-  if [ -n "$(git log --oneline origin/master..HEAD 2>/dev/null)" ]; then
-    log "helper 有本地未推送提交，执行补全。"
+  local fingerprint
+  fingerprint=$(skip_list_fingerprint)
+
+  # 指纹计算失败时无法判定，保守执行且不写状态
+  if [ -z "$fingerprint" ]; then
+    GUARD_RECORD_STATE=0
+    log "无法计算 skip-list 指纹，执行补全。"
     return 0
   fi
 
-  local current_commit fingerprint
-  current_commit=$(upstream_commit_sha)
-  fingerprint=$(skip_list_fingerprint)
-
   # 取不到上游 SHA 时无法判定，保守执行
-  if [ -z "$current_commit" ]; then
+  if [ -z "$GUARD_CURRENT_COMMIT" ]; then
+    GUARD_RECORD_STATE=0
     log "无法取得上游提交 SHA，执行补全。"
     return 0
   fi
 
   guard_state_read
-  if [ "$current_commit" = "$GUARD_LAST_COMMIT" ] \
+  # 状态记录的提交必须已进入本地历史；仓库回退或状态文件迁移后不能据此跳过
+  if [ -n "$GUARD_LAST_COMMIT" ] \
+     && ! git -C "$BANGUMI_DATA_DIR" merge-base --is-ancestor "$GUARD_LAST_COMMIT" HEAD 2>/dev/null; then
+    log "本地历史不包含状态记录的上游提交，执行补全。"
+    return 0
+  fi
+  # 到期条目需要在下一次扫描中释放并重试
+  if skip_list_has_expired; then
+    log "skip-list 存在到期条目，执行补全。"
+    return 0
+  fi
+  if [ "$GUARD_CURRENT_COMMIT" = "$GUARD_LAST_COMMIT" ] \
      && [ "$fingerprint" = "$GUARD_LAST_FINGERPRINT" ]; then
     GUARD_SKIP=1
     log "上游提交与 skip-list 均未变化，跳过补全扫描。"
@@ -738,6 +920,96 @@ cleanup_merge() {
   )
 }
 
+# 同步指定仓库的上游 master：合并 FETCH_HEAD 并自动解决 DU/UD 冲突。
+# 结果写入 SYNC_FETCH_OK、SYNC_MERGED、SYNC_UPDATED 三个全局变量，
+# 分别表示 fetch 是否成功、上游提交是否在本地历史、本轮是否带入上游提交。
+# 合并 fetch 得到的 FETCH_HEAD，并自动解决 DU/UD 冲突。
+# $1=仓库路径 $2=合并说明 $3=是否允许无关历史(0/1) $4=日志标签
+merge_fetched_branch() {
+  local repo_path="$1"
+  local merge_msg="$2"
+  local allow_unrelated="$3"
+  local repo_label="$4"
+  local f
+
+  cd "$repo_path" || return 1
+  if [ "$allow_unrelated" = "1" ]; then
+    git merge FETCH_HEAD -X ours --allow-unrelated-histories -m "$merge_msg" 2>/dev/null || true
+  else
+    git merge FETCH_HEAD -X ours -m "$merge_msg" 2>/dev/null || true
+  fi
+
+  # merge 失败后，检测并自动解决冲突
+  #   git ls-files --unmerged 无法检测 DU/UD（modify/delete）冲突，
+  #   必须用 git status --porcelain 补检。
+  #   冲突状态前缀：UU=内容冲突，DU=我们删了上游改了，UD=我们改了上游删了
+  if git ls-files --unmerged 2>/dev/null | grep -q . \
+      || git status --porcelain 2>/dev/null | grep -qE '^(UU|DU|UD)'; then
+    log "$repo_label 检测到合并冲突，正在自动解决..."
+    for f in $(git status --porcelain 2>/dev/null | grep '^DU ' | cut -c4-); do
+      log "  冲突(DU) $f：本地无此文件，上游仍有内容，保留本地状态"
+      git rm -f -- "$f" 2>/dev/null || true
+    done
+    for f in $(git status --porcelain 2>/dev/null | grep '^UD ' | cut -c4-); do
+      log "  冲突(UD) $f：上游无此文件，本地仍有内容，保留本地版本"
+      git checkout --ours -- "$f" 2>/dev/null || true
+      git add -- "$f" 2>/dev/null || true
+    done
+    git -c user.name="auto-sync" -c user.email="auto-sync@localhost" \
+      commit --no-edit 2>/dev/null || true
+    log "$repo_label 冲突已自动解决，合并完成。"
+  elif git status --porcelain 2>/dev/null | grep -qE '^(DU|UD|UU|AA)'; then
+    log "$repo_label 无法自动解决的冲突，重置到 HEAD..."
+    git merge --abort 2>/dev/null || true
+    git reset --hard HEAD 2>/dev/null || true
+  fi
+}
+
+sync_upstream() {
+  local repo_path="$1"
+  local upstream_url="$2"
+  local repo_label="$3"
+  local merge_msg="$4"
+  local was_merged
+
+  SYNC_FETCH_OK=0
+  SYNC_MERGED=0
+  SYNC_UPDATED=0
+
+  cd "$repo_path" || return 0
+  cleanup_merge "$repo_path"
+
+  # fetch 失败时不合并 FETCH_HEAD，避免引入陈旧的引用
+  if ! git_with_proxy fetch "$upstream_url" master "$repo_label"; then
+    log "$repo_label fetch 失败，本轮保留本地内容。"
+    return 0
+  fi
+  SYNC_FETCH_OK=1
+
+  # 无法切换到 master 时不合并，避免把上游提交合入其他分支
+  if ! git checkout master --quiet 2>/dev/null; then
+    log "WARN: $repo_label 无法切换到 master，本轮跳过上游合并。"
+    return 0
+  fi
+  was_merged=0
+  if upstream_is_merged "$repo_path"; then
+    was_merged=1
+  fi
+  # 合并说明显式给出：git 的默认标题会把 insteadOf 改写后的反代地址写进去
+  merge_fetched_branch "$repo_path" "$merge_msg" 0 "$repo_label"
+
+  if upstream_is_merged "$repo_path"; then
+    SYNC_MERGED=1
+  else
+    log "WARN: $repo_label 上游提交未进入本地历史，本轮不更新守卫状态。"
+  fi
+  # 只有上游提交在本轮进入本地历史才算上游有更新；
+  # 合并失败后产生的其他提交不应触发发版
+  if [ "$was_merged" = "0" ] && [ "$SYNC_MERGED" = "1" ]; then
+    SYNC_UPDATED=1
+  fi
+}
+
 # HTTP 代理连通性测试（用 git 真实测试）
 test_http_proxy() {
   local hp="$1"
@@ -757,9 +1029,14 @@ test_http_proxy() {
 command -v git  >/dev/null 2>&1 || die "git 未安装"
 command -v node >/dev/null 2>&1 || die "node 未安装"
 
+git -C "$HELPER_DIR" rev-parse --git-dir >/dev/null 2>&1 || die "helper 仓库路径无效: $HELPER_DIR"
+git -C "$BANGUMI_DATA_DIR" rev-parse --git-dir >/dev/null 2>&1 \
+  || die "bangumi-data 仓库路径无效: $BANGUMI_DATA_DIR"
+
 log "=== 开始自动同步 ==="
 log "helper:       $HELPER_DIR"
 log "bangumi-data: $BANGUMI_DATA_DIR"
+log "stats:        $STATS_FILE"
 log "token:        ${GITHUB_TOKEN_SRC}"
 if [ "$CREDENTIAL_STORE_OK" = "1" ]; then
   log "cred store:   ~/.git-credentials 已登记公共代理凭据"
@@ -792,59 +1069,24 @@ fi
 # ── 同步 bangumi-data 上游 ────────────────────────────────────────────────────
 
 UPSTREAM_UPDATED=0  # 记录上游是否带来新提交（用于决定是否发布新版本）
+UPSTREAM_FETCH_OK=1
+UPSTREAM_SYNC_OK=0
 
 if [ "$FORCE" = "1" ]; then
   log "--force 模式：跳过上游同步，直接进行补全..."
 else
   log "同步 bangumi-data 上游..."
-  cd "$BANGUMI_DATA_DIR"
+  sync_upstream "$BANGUMI_DATA_DIR" "$UPSTREAM_BANGUMI_DATA" \
+    "bangumi-data/bangumi-data" "merge: 同步上游 bangumi-data"
+  UPSTREAM_FETCH_OK="$SYNC_FETCH_OK"
+  UPSTREAM_SYNC_OK="$SYNC_MERGED"
+  UPSTREAM_UPDATED="$SYNC_UPDATED"
 
-  cleanup_merge "$BANGUMI_DATA_DIR"
-  git_with_proxy fetch "$UPSTREAM_BANGUMI_DATA" master "bangumi-data/bangumi-data"
-  git checkout master --quiet 2>/dev/null || true
-
-  # 记录 fetch 前的 HEAD，用于判断上游是否有新内容
-  _before=$(git rev-parse HEAD 2>/dev/null || echo "")
-  # 合并说明显式给出：git 的默认标题会把 insteadOf 改写后的反代地址写进去
-  git merge FETCH_HEAD -X ours -m "merge: 同步上游 bangumi-data" 2>/dev/null || true
-
-  # merge 失败后，检测并自动解决冲突
-  #   git ls-files --unmerged 无法检测 DU/UD（modify/delete）冲突，
-  #   必须用 git status --porcelain 补检。
-  #   冲突状态前缀：UU=内容冲突，DU=我们删了上游改了，UD=我们改了上游删了
-  if git ls-files --unmerged 2>/dev/null | grep -q . \
-      || git status --porcelain 2>/dev/null | grep -qE '^(UU|DU|UD)'; then
-    log "检测到合并冲突，正在自动解决..."
-    # DU：我们删了、上游改了 → 保持删除
-    for f in $(git status --porcelain 2>/dev/null | grep '^DU ' | cut -c4-); do
-      log "  冲突(DU) $f：我们已删除，上游有修改，保持删除"
-      git rm -f -- "$f" 2>/dev/null || true
-    done
-    # UD：我们改了、上游删了 → 保持我们的版本
-    for f in $(git status --porcelain 2>/dev/null | grep '^UD ' | cut -c4-); do
-      log "  冲突(UD) $f：上游已删除，我们仍有修改，保持我们的版本"
-      git checkout --ours -- "$f" 2>/dev/null || true
-      git add -- "$f" 2>/dev/null || true
-    done
-    # 创建 merge commit 完成合并
-    git -c user.name="auto-sync" -c user.email="auto-sync@localhost" \
-      commit --no-edit 2>/dev/null || true
-    log "冲突已自动解决，合并完成。"
-  elif git status --porcelain 2>/dev/null | grep -qE '^(DU|UD|UU|AA)'; then
-    # 其他未自动解决的冲突（理论上不会到这里，上面的 if 已经捕获）
-    log "无法自动解决的冲突，重置到 HEAD..."
-    git merge --abort 2>/dev/null || true
-    git reset --hard HEAD 2>/dev/null || true
-  fi
-
-  _after=$(git rev-parse HEAD 2>/dev/null || echo "")
-  if [ "$_before" != "$_after" ]; then
-    UPSTREAM_UPDATED=1
+  if [ "$UPSTREAM_UPDATED" = "1" ]; then
     log "上游有新提交，将创建触发提交。"
   else
     log "上游无新提交。"
   fi
-
   log "bangumi-data 同步完成。"
 fi
 
@@ -854,31 +1096,8 @@ if [ "$FORCE" = "1" ]; then
   log "--force 模式：跳过 helper 上游同步。"
 else
   log "同步 helper 上游..."
-  cd "$HELPER_DIR"
-
-  cleanup_merge "$HELPER_DIR"
-  git_with_proxy fetch "$UPSTREAM_HELPER" master "bangumi-data/helper"
-  # 合并说明显式给出：git 的默认标题会把 insteadOf 改写后的反代地址写进去
-  git merge FETCH_HEAD -X ours -m "merge: 同步上游 helper" 2>/dev/null || true
-
-  # 冲突自动解决（与 bangumi-data 同步逻辑一致）
-  if git ls-files --unmerged 2>/dev/null | grep -q . \
-      || git status --porcelain 2>/dev/null | grep -qE '^(UU|DU|UD)'; then
-    log "helper 同步检测到合并冲突，正在自动解决..."
-    for f in $(git status --porcelain 2>/dev/null | grep '^DU ' | cut -c4-); do
-      log "  冲突(DU) $f：我们已删除，上游有修改，保持删除"
-      git rm -f -- "$f" 2>/dev/null || true
-    done
-    for f in $(git status --porcelain 2>/dev/null | grep '^UD ' | cut -c4-); do
-      log "  冲突(UD) $f：上游已删除，我们仍有修改，保持我们的版本"
-      git checkout --ours -- "$f" 2>/dev/null || true
-      git add -- "$f" 2>/dev/null || true
-    done
-    git -c user.name="auto-sync" -c user.email="auto-sync@localhost" \
-      commit --no-edit 2>/dev/null || true
-    log "helper 冲突已自动解决，合并完成。"
-  fi
-
+  sync_upstream "$HELPER_DIR" "$UPSTREAM_HELPER" \
+    "bangumi-data/helper" "merge: 同步上游 helper"
   log "helper 同步完成。"
 fi
 
@@ -897,16 +1116,22 @@ fi
 log "开始补全缺失的 season_id / video_sn..."
 cd "$BANGUMI_DATA_DIR"
 
+# 状态判定只使用本次补全生成的统计，运行前清除该文件
+rm -f "$STATS_FILE" 2>/dev/null || true
+
 if [ "$DRY_RUN" = "1" ]; then
-  node "$HELPER_DIR/fill-missing-ids.js" --dry-run
+  node "$HELPER_DIR/fill-missing-ids.js" --data-dir "$BANGUMI_DATA_DIR/data/items" --dry-run
   log "[dry-run] 完成，未写入文件。"
   exit 0
 fi
 
-if node "$HELPER_DIR/fill-missing-ids.js" --stats-file "$STATS_FILE"; then
+if node "$HELPER_DIR/fill-missing-ids.js" --data-dir "$BANGUMI_DATA_DIR/data/items" --stats-file "$STATS_FILE"; then
   log "补全完成。"
-  # 补全成功后记录本轮状态；失败时不写，保证下一轮重跑
-  guard_state_write "$(upstream_commit_sha)" "$(skip_list_fingerprint)"
+  # 全部条目成功后才记录实际合入的上游提交与补全后的指纹；
+  # 存在失败项时保留旧状态，保证下一轮继续重试
+  if guard_should_record_state; then
+    guard_state_write "$GUARD_SYNCED_COMMIT" "$(skip_list_fingerprint)"
+  fi
 else
   # 上游有更新时，即使补全失败也要继续发布（上游数据已有变化）
   if [ "$UPSTREAM_UPDATED" = "1" ]; then
@@ -973,8 +1198,8 @@ if [ "$DO_PUBLISH" = "1" ] && ([ "$UPSTREAM_UPDATED" = "1" ] || [ "$DATA_COMMITT
     get_upstream_info
     log "上游版本信息获取完成: UPSTREAM_VER=$UPSTREAM_VER"
 
-    CURRENT_VER=$(node -e "console.log(require('./package.json').version)" 2>/dev/null || echo "0.3.200")
-    log "当前 package.json 版本: $CURRENT_VER"
+    CURRENT_VER=$(node -e "console.log(require('./package.json').version)" 2>/dev/null)
+    log "当前 package.json 版本: ${CURRENT_VER:-未知}"
 
     if [ "$TEST_COMMIT" = "1" ] || [ "$TEST_FULL" = "1" ]; then
       # 测试模式：0.3.200-test.1, 0.3.200-test.2, ...
@@ -993,52 +1218,72 @@ if [ "$DO_PUBLISH" = "1" ] && ([ "$UPSTREAM_UPDATED" = "1" ] || [ "$DATA_COMMITT
     else
       # 正式模式：根据当前版本与上游版本的关系计算下一版本号
       # 详见 calc_next_version 函数注释
-      NEXT_VER=$(calc_next_version "$CURRENT_VER" "$UPSTREAM_VER")
-      log "版本计算：当前版=$CURRENT_VER, 上游版=$UPSTREAM_VER, 下一个版=$NEXT_VER"
-      log "上游 tag 时间: $UPSTREAM_TAG_DT_CST"
+      if [ -z "$UPSTREAM_VER" ]; then
+        log "WARNING: 无法获取上游版本，跳过本地发布，由 GitHub Actions 处理。"
+        PUBLISH_STATUS="⚠️ 无法获取上游版本，走 Actions"
+        NEXT_VER=""
+      elif [ -z "$CURRENT_VER" ]; then
+        log "WARNING: 无法读取当前版本，跳过本地发布。"
+        PUBLISH_STATUS="⚠️ 无法读取当前版本，走 Actions"
+        NEXT_VER=""
+      else
+        NEXT_VER=$(calc_next_version "$CURRENT_VER" "$UPSTREAM_VER")
+        if [ -n "$NEXT_VER" ]; then
+          log "版本计算：当前版=$CURRENT_VER, 上游版=$UPSTREAM_VER, 下一个版=$NEXT_VER"
+          log "上游 tag 时间: $UPSTREAM_TAG_DT_CST"
+        else
+          log "WARNING: 版本计算失败，跳过本地发布。"
+          PUBLISH_STATUS="⚠️ 版本计算失败，走 Actions"
+        fi
+      fi
     fi
 
-    log "开始 npm run build..."
-    npm run build
-    BUILD_EXIT=$?
-    log "npm run build 完成，退出码: $BUILD_EXIT"
+    if [ -n "$NEXT_VER" ]; then
+      log "开始 npm run build..."
+      npm run build
+      BUILD_EXIT=$?
+      log "npm run build 完成，退出码: $BUILD_EXIT"
 
-    log "设置 package.json 版本: $NEXT_VER"
-    npm pkg set version="$NEXT_VER"
-    PKG_EXIT=$?
-    log "npm pkg set 完成，退出码: $PKG_EXIT"
+      log "设置 package.json 版本: $NEXT_VER"
+      npm pkg set version="$NEXT_VER"
+      PKG_EXIT=$?
+      log "npm pkg set 完成，退出码: $PKG_EXIT"
 
-    log "提交版本变更..."
-    git add package.json
-    git commit -m "chore(release): $NEXT_VER [skip ci]"
-    COMMIT_EXIT=$?
-    log "git commit 完成，退出码: $COMMIT_EXIT"
-    git tag -f "v$NEXT_VER" >/dev/null 2>&1
-    log "git tag v$NEXT_VER 完成"
+      log "提交版本变更..."
+      git add package.json
+      git commit -m "chore(release): $NEXT_VER [skip ci]"
+      COMMIT_EXIT=$?
+      log "git commit 完成，退出码: $COMMIT_EXIT"
+      git tag -f "v$NEXT_VER" >/dev/null 2>&1
+      log "git tag v$NEXT_VER 完成"
 
-    log "开始 npm publish..."
-    if npm publish --access public --tag latest 2>&1; then
-      log "已发布 @wan0ge/bangumi-data@$NEXT_VER"
-      PUBLISH_STATUS="✅ 已发布 v$NEXT_VER"
-    else
-      PUBLISH_EXIT=$?
-      log "WARNING: npm publish 失败（可能未登录），退出码: $PUBLISH_EXIT，版本提交和 tag 将随推送一起提交，由 GitHub Actions 发布。"
-      send_dingtalk_notification "npm publish 失败" "⚠️ npm publish 失败，版本提交已创建，将由 GitHub Actions 发布。
+      log "开始 npm publish..."
+      if npm publish --access public --tag latest 2>&1; then
+        log "已发布 @wan0ge/bangumi-data@$NEXT_VER"
+        PUBLISH_STATUS="✅ 已发布 v$NEXT_VER"
+      else
+        PUBLISH_EXIT=$?
+        log "WARNING: npm publish 失败（可能未登录），退出码: $PUBLISH_EXIT，版本提交和 tag 将随推送一起提交，由 GitHub Actions 发布。"
+        send_dingtalk_notification "npm publish 失败" "⚠️ npm publish 失败，版本提交已创建，将由 GitHub Actions 发布。
 
 版本: v${NEXT_VER}
 时间: $(get_cst_time)
 来自：bangumi data" 2>/dev/null || true
-      PUBLISH_STATUS="⚠️ 本地发布失败，走 Actions"
+        PUBLISH_STATUS="⚠️ 本地发布失败，走 Actions"
+      fi
+      log "npm publish 部分完成"
+    else
+      log "跳过本地版本发布，由 GitHub Actions 处理。"
     fi
-    log "npm publish 部分完成"
     set -e
   fi
 fi
 
 # ── 推送到 GitHub ──────────────────────────────────────────────────────────────
 
-if [ "$DATA_COMMITTED" = "1" ] || [ "$FORCE_PUSH" = "1" ]; then
+if [ "$DATA_COMMITTED" = "1" ] || [ "$FORCE_PUSH" = "1" ] || [ "$GUARD_PENDING_PUSH" = "1" ]; then
   [ "$FORCE_PUSH" = "1" ] && log "--force-push 模式：即使无数据变更也测试推送链路..."
+  [ "$GUARD_PENDING_PUSH" = "1" ] && log "存在本地未推送提交，执行推送..."
 
   # 逐仓库累计推送结果，失败通知据此区分「部分成功」的情形
   PUSH_SUMMARY=""
@@ -1052,11 +1297,12 @@ if [ "$DATA_COMMITTED" = "1" ] || [ "$FORCE_PUSH" = "1" ]; then
     PUSH_TRIES=$((PUSH_TRIES + 1))
     cleanup_merge "$BANGUMI_DATA_DIR"
     # 先取回落后再合并。合并说明显式给出，避免默认标题写入反代地址
-    git_with_proxy fetch "$ORIGIN_BANGUMI_DATA" master "bangumi-data/bangumi-data" \
-      || log "fetch 失败，跳过同步远程..."
-    git merge FETCH_HEAD -X ours --allow-unrelated-histories \
-      -m "merge: 同步远端 bangumi-data" 2>/dev/null \
-      || log "远端无新内容或与本地无关联，按当前内容推送..."
+    # fetch 失败时不合并 FETCH_HEAD，避免引入陈旧或错位的引用
+    if git_with_proxy fetch "$ORIGIN_BANGUMI_DATA" master "bangumi-data/bangumi-data"; then
+      merge_fetched_branch "$BANGUMI_DATA_DIR" "merge: 同步远端 bangumi-data" 1 "bangumi-data/bangumi-data"
+    else
+      log "fetch 失败，跳过同步远程..."
+    fi
     # 先推 master 分支（不含 tags）
     if git_with_proxy push "$ORIGIN_BANGUMI_DATA" master "bangumi-data/bangumi-data"; then
       PUSH_OK=1
@@ -1106,10 +1352,12 @@ if [ "$DATA_COMMITTED" = "1" ] || [ "$FORCE_PUSH" = "1" ]; then
   while [ $PUSH_TRIES -lt 3 ]; do
     PUSH_TRIES=$((PUSH_TRIES + 1))
     cleanup_merge "$HELPER_DIR"
-    git_with_proxy fetch "$ORIGIN_HELPER" master "bangumi-data/helper" \
-      || log "fetch 失败，跳过同步远程..."
-    git merge FETCH_HEAD -m "merge: 同步远端 helper" 2>/dev/null \
-      || log "远端无新内容，按当前内容推送..."
+    # fetch 失败时不合并 FETCH_HEAD，避免引入陈旧或错位的引用
+    if git_with_proxy fetch "$ORIGIN_HELPER" master "bangumi-data/helper"; then
+      merge_fetched_branch "$HELPER_DIR" "merge: 同步远端 helper" 0 "bangumi-data/helper"
+    else
+      log "fetch 失败，跳过同步远程..."
+    fi
     if git_with_proxy push "$ORIGIN_HELPER" master "bangumi-data/helper"; then
       PUSH_OK=1
       PUSH_SUMMARY="${PUSH_SUMMARY}* helper: ✅ 已推送
@@ -1163,9 +1411,6 @@ if [ "$DATA_COMMITTED" = "1" ]; then
     STATS_SECTION=""
   fi
 
-  # 读取当前版本号 + 上游版本信息
-  CURRENT_VER="$(node -e "console.log(require('$HELPER_DIR/package.json').version)" 2>/dev/null)"
-
   # 确保有上游信息（正式模式时 get_upstream_info 已在 publish 部分调用过）
   if [ -z "$UPSTREAM_VER" ]; then
     get_upstream_info
@@ -1175,15 +1420,19 @@ if [ "$DATA_COMMITTED" = "1" ]; then
     VERSION_SECTION="
 📦 **发布:**
 * 我们的版本: v${NEXT_VER}
-* 上游版本: v${UPSTREAM_VER} (${UPSTREAM_TAG_DT_CST})
+* 上游版本: v${UPSTREAM_VER:-未知} (${UPSTREAM_TAG_DT_CST})
 * 状态: ${PUBLISH_STATUS}"
   elif [ -n "$NEXT_VER" ]; then
     VERSION_SECTION="
 📦 **版本:** v${NEXT_VER}
-* 基于上游: v${UPSTREAM_VER} (${UPSTREAM_TAG_DT_CST})"
+* 基于上游: v${UPSTREAM_VER:-未知} (${UPSTREAM_TAG_DT_CST})"
+  elif [ -n "${PUBLISH_STATUS:-}" ]; then
+    VERSION_SECTION="
+📦 **版本:**
+* 状态: ${PUBLISH_STATUS}"
   else
     VERSION_SECTION="
-* 上游版本: v${UPSTREAM_VER} (${UPSTREAM_TAG_DT_CST})"
+* 上游版本: v${UPSTREAM_VER:-未知} (${UPSTREAM_TAG_DT_CST})"
   fi
 
   # 判断是数据补全还是测试提交

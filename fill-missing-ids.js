@@ -22,7 +22,7 @@ const { fetch, delay } = require('./lib/utils.js');
 
 // ─── 配置 ──────────────────────────────────────────────────────────────────
 
-const BANGUMI_DATA_DIR = path.resolve(__dirname, '../bangumi-data/data/items');
+// 数据目录由 --data-dir 指定；缺省时使用与 helper 同级的 bangumi-data/data/items
 
 // site 分类：需要补充哪个字段
 const SITE_SEASON_ID = new Set(['bilibili', 'bilibili_hk_mo_tw', 'bilibili_tw', 'bilibili_hk_mo']);
@@ -62,6 +62,12 @@ const SITE_ONLY = (() => {
 const STATS_FILE = (() => {
   const idx = args.indexOf('--stats-file');
   return idx !== -1 ? args[idx + 1] : null;
+})();
+const DATA_DIR = (() => {
+  const idx = args.indexOf('--data-dir');
+  return idx !== -1 && args[idx + 1]
+    ? path.resolve(args[idx + 1])
+    : path.resolve(__dirname, '../bangumi-data/data/items');
 })();
 
 // ─── 工具函数 ──────────────────────────────────────────────────────────────
@@ -112,20 +118,36 @@ async function saveSkipList(data) {
 }
 
 /**
- * 检查某条 ID 是否应跳过
+ * 清理所有已到期的跳过条目
+ * 在加载后统一执行，未进入本轮扫描的条目也能按期释放
+ * @returns {number} 清理的条目数
+ */
+function pruneSkipList(skipList) {
+  let removed = 0;
+  const now = new Date();
+  for (const type of Object.keys(skipList)) {
+    const group = skipList[type];
+    if (!group || typeof group !== 'object') continue;
+    for (const id of Object.keys(group)) {
+      const entry = group[id];
+      if (entry && entry.skipUntil && now >= new Date(entry.skipUntil)) {
+        delete group[id];
+        removed++;
+      }
+    }
+    if (Object.keys(group).length === 0) delete skipList[type];
+  }
+  return removed;
+}
+
+/**
+ * 检查某条 ID 是否处于跳过期（到期条目已在加载时清理）
  * @returns {boolean}
  */
 function isSkipped(skipList, type, id) {
   const entry = skipList[type]?.[id];
   if (!entry || !entry.skipUntil) return false;
-  const skipUntil = new Date(entry.skipUntil);
-  if (new Date() >= skipUntil) {
-    // 跳过时间已到，从列表中移除
-    delete skipList[type][id];
-    if (Object.keys(skipList[type]).length === 0) delete skipList[type];
-    return false;
-  }
-  return true;
+  return new Date() < new Date(entry.skipUntil);
 }
 
 /**
@@ -408,14 +430,14 @@ function reorderSiteFields(site, newFields = {}) {
  * 从最新年份/月份往回扫描，找到 count 个条目的 id 列表
  */
 async function findLatestSampleEntries(siteSet, count) {
-  const years = (await fs.readdir(BANGUMI_DATA_DIR))
+  const years = (await fs.readdir(DATA_DIR))
     .filter(y => /^\d{4}$/.test(y))
     .sort()
     .reverse(); // 最新在前
 
   const entries = [];
   for (const year of years) {
-    const yearDir = path.join(BANGUMI_DATA_DIR, year);
+    const yearDir = path.join(DATA_DIR, year);
     const files = (await fs.readdir(yearDir))
       .filter(f => f.endsWith('.json'))
       .sort()
@@ -667,19 +689,24 @@ async function testConnectivity() {
 // ─── 主逻辑 ────────────────────────────────────────────────────────────────
 
 async function run() {
-  if (!await fs.pathExists(BANGUMI_DATA_DIR)) {
-    console.error(`bangumi-data 目录不存在：${BANGUMI_DATA_DIR}`);
-    console.error('请确认 bangumi-data 仓库与 helper 仓库在同一父目录下');
+  if (!await fs.pathExists(DATA_DIR)) {
+    console.error(`bangumi-data 目录不存在：${DATA_DIR}`);
+    console.error('请确认 --data-dir 指向 bangumi-data 的 data/items 目录');
     process.exit(1);
   }
 
   // ── 第一步：扫描缺失条目 ───────────────────────────────────────
 
-  // 加载 skip list
+  // 加载 skip list，并释放已到期的条目
   const skipList = await loadSkipList();
+  const prunedCount = pruneSkipList(skipList);
+  if (!DRY_RUN && prunedCount > 0) {
+    await saveSkipList(skipList);
+    console.log(`已释放 ${prunedCount} 个到期的跳过条目。`);
+  }
   let skippedCount = 0;
 
-  const years = (await fs.readdir(BANGUMI_DATA_DIR)).filter(y => /^\d{4}$/.test(y));
+  const years = (await fs.readdir(DATA_DIR)).filter(y => /^\d{4}$/.test(y));
 
   const missingSeasonId = []; // { filePath, itemIdx, siteIdx, mediaId }
   const missingVideoSn  = []; // { filePath, itemIdx, siteIdx, gamerId }
@@ -687,7 +714,7 @@ async function run() {
 
   let totalFiles = 0;
   for (const year of years.sort()) {
-    const yearDir = path.join(BANGUMI_DATA_DIR, year);
+    const yearDir = path.join(DATA_DIR, year);
     const files = (await fs.readdir(yearDir)).filter(f => f.endsWith('.json')).sort();
     for (const file of files) {
       totalFiles++;
@@ -730,8 +757,10 @@ async function run() {
     }
   }
 
-  // 过期的 skip 条目已由 isSkipped() 自动清除，刷新到磁盘
-  await saveSkipList(skipList);
+  // 过期的 skip 条目已在加载时清理，非 dry-run 时刷新到磁盘
+  if (!DRY_RUN) {
+    await saveSkipList(skipList);
+  }
 
   const totalMissing = missingSeasonId.length + missingVideoSn.length + missingRelated.length;
   console.log(`\n扫描完成：共 ${totalFiles} 个月份文件`);
@@ -825,7 +854,7 @@ async function run() {
         failSeasonId++;
         const items = await getItems(filePath);
         const siteName = items[itemIdx].sites[siteIdx].site;
-        failedSeasonId.push({ mediaId, site: siteName, filePath: path.relative(BANGUMI_DATA_DIR, filePath), reason });
+        failedSeasonId.push({ mediaId, site: siteName, filePath: path.relative(DATA_DIR, filePath), reason });
         // HTTP 412 是临时风控，不计入 skip-list
         if (!cached && (!reason || !reason.includes('HTTP 412'))) {
           recordFailure(skipList, 'bilibili', mediaId);
@@ -871,7 +900,7 @@ async function run() {
         failVideoSn++;
         const items = await getItems(filePath);
         const siteName = items[itemIdx].sites[siteIdx].site;
-        failedVideoSn.push({ gamerId, site: siteName, filePath: path.relative(BANGUMI_DATA_DIR, filePath), reason });
+        failedVideoSn.push({ gamerId, site: siteName, filePath: path.relative(DATA_DIR, filePath), reason });
         // HTTP 412 是临时风控，不计入 skip-list
         if (!cached && (!reason || !reason.includes('HTTP 412'))) {
           recordFailure(skipList, 'gamer', gamerId);
@@ -916,7 +945,7 @@ async function run() {
         doneRelated++;
       } else {
         failRelated++;
-        failedRelated.push({ mediaId, label, filePath: path.relative(BANGUMI_DATA_DIR, filePath), reason });
+        failedRelated.push({ mediaId, label, filePath: path.relative(DATA_DIR, filePath), reason });
       }
       if (!cached) await delay(3000);  // 提高请求间隔，避免 bilibili 风控 412
     }

@@ -1,0 +1,5 @@
+# 跨平台脚本与配置模板统一使用 LF，避免 Windows 检出时写入 CRLF
+.gitattributes         text eol=lf
+auto-sync.sh           text eol=lf
+auto-sync.conf.example text eol=lf
+fill-missing-ids.js    text eol=lf
