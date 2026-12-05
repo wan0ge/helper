@@ -3,11 +3,10 @@
 #
 # 自动同步 upstream 并补全 season_id / video_sn，最后 git push
 #
-# Token 配置（按优先级，推荐用文件）：
-#   A. ~/.github_token 文件（最安全，权限 600）
-#        echo "ghp_xxx" > ~/.github_token && chmod 600 ~/.github_token
-#   B. 环境变量：export GITHUB_TOKEN="ghp_xxx"
-#   C. --token 参数（仅测试用，会留在 shell 历史里）
+# Token 读取顺序：--token 参数 > 环境变量 GITHUB_TOKEN
+#   > 配置文件中 GITHUB_TOKEN_FILE 指向的文件 > git credential store
+# 文件路径在 auto-sync.conf 中配置，建议权限 600。
+# --token 参数会留在 shell 历史里，仅用于测试。
 #
 # 用法：
 #   sh auto-sync.sh                  # 普通运行
@@ -30,58 +29,62 @@ HELPER_DIR="$SCRIPT_DIR"
 BANGUMI_DATA_DIR="$(cd "$SCRIPT_DIR/../bangumi-data" 2>/dev/null && pwd || echo "$SCRIPT_DIR/../bangumi-data")"
 LOG_PREFIX="[auto-sync $(date '+%Y-%m-%d %H:%M:%S')]"
 
-# Token（按优先级读取）
+# Token：环境变量或命令行参数可先于配置文件提供
 GITHUB_TOKEN=""
-GITHUB_USER="wan0ge"
 
-# ── Netlify 边缘反代 ────────────────────────────────────────────────
+# ── 配置加载 ─────────────────────────────────────────────────────────
 #
-# 三个专用路径按「整段 URL 前缀替换」的方式工作：目标地址的 GitHub 前缀整体
-# 换成对应的反代路径，而不是把完整 URL 拼接在反代之后。映射关系由 Netlify
-# Edge Function 的 PROXY_CONFIG 定义：
-#
-#   /gh-wan0ge    ← https://github.com/wan0ge              自有仓库，读写
-#   /gh-upstream  ← https://github.com/bangumi-data        上游仓库，只读
-#   /gh-api       ← https://api.github.com/repos/bangumi-data/bangumi-data
-#
-# 重写交由 git 的 url.<base>/.insteadOf 前缀匹配完成，例如：
-#   https://github.com/wan0ge/helper.git
-#     → https://elegy233.netlify.app/gh-wan0ge/helper.git
-#
-# 写操作需要凭据随链路抵达 GitHub：凭据置于反代 URL 的 userinfo 段，使 git
-# 向反代主机发出 Basic Authorization，边缘函数以 headers: request.headers
-# 原样转发请求头，GitHub 据此完成鉴权。只读操作不带凭据。
-NETLIFY_PROXY="https://elegy233.netlify.app"
-WRITE_PROXY="${NETLIFY_PROXY}/gh-wan0ge"
-READ_PROXY="${NETLIFY_PROXY}/gh-upstream"
-API_PROXY="${NETLIFY_PROXY}/gh-api"
+# 脚本只提供默认值，实际取值来自 auto-sync.conf。加载顺序为
+# 默认值 → 配置文件 → 命令行参数，后者覆盖前者。
+# 各字段含义与示例见 auto-sync.conf.example。
 
-# 各反代路径承接的 GitHub 源前缀
-WRITE_PROXY_PREFIX="https://github.com/wan0ge/"
-READ_PROXY_PREFIX="https://github.com/bangumi-data/"
-API_PROXY_PREFIX="https://api.github.com/repos/bangumi-data/bangumi-data"
+GITHUB_USER=""
+GITHUB_TOKEN_FILE="$HOME/.github_token"
 
-# 公共 GitHub 代理（读写操作的次级链路）
-#
-# 形态上把完整目标 URL 拼接在代理之后（https://<代理>/https://github.com/…），
-# 与 Netlify 边缘反代的前缀替换不同，两者各自构造一套重写规则。
-# 这类服务不向 GitHub 转交 Authorization，写操作止步于 GitHub 的匿名写保护；
-# 读操作无需凭据即可受益，个别节点在透传认证时亦可用于写操作。
-GITHUB_PROXIES="https://gh-proxy.org,https://hk.gh-proxy.org,https://cdn.gh-proxy.org,https://edgeone.gh-proxy.org"
+NETLIFY_PROXY=""
+WRITE_PROXY_PATH=""
+READ_PROXY_PATH=""
+API_PROXY_PATH=""
 
-# 参与同步的仓库地址
-#
-# 这里直接书写 GitHub 规范地址，而非引用仓库里的 remote 别名：remote URL 由外部
-# 环境决定，可被写成嵌套代理形态，而 insteadOf 依赖 URL 前缀精确匹配，一旦写成
-# 嵌套形态就命中不到重写规则，请求会退化为直连该失效节点。
-ORIGIN_BANGUMI_DATA="https://github.com/wan0ge/bangumi-data.git"
-ORIGIN_HELPER="https://github.com/wan0ge/helper.git"
-UPSTREAM_BANGUMI_DATA="https://github.com/bangumi-data/bangumi-data.git"
-UPSTREAM_HELPER="https://github.com/bangumi-data/helper.git"
+WRITE_PROXY_PREFIX=""
+READ_PROXY_PREFIX=""
+API_PROXY_PREFIX=""
 
-# HTTP 代理备选（局域网设备）
-# 脚本启动时逐个测试连通性，不可达的节点会从本轮列表中剔除
-HTTP_PROXY_LIST="http://192.168.8.234:28235,http://192.168.8.139:28235,socks5://192.168.8.231:2080,http://192.168.8.105:28235"
+GITHUB_PROXIES=""
+HTTP_PROXY_LIST=""
+
+ORIGIN_BANGUMI_DATA=""
+ORIGIN_HELPER=""
+UPSTREAM_BANGUMI_DATA=""
+UPSTREAM_HELPER=""
+
+DINGTALK_PROXY_URL=""
+ENABLE_DINGTALK_NOTIFY=1
+NOTIFY_TIMEOUT=5
+
+ENABLE_COMMIT_GUARD=1
+GUARD_STATE_FILE="$SCRIPT_DIR/.sync-guard-state"
+
+# 配置文件路径可由环境变量指定，默认与脚本同目录。
+# 配置属于本机状态，不进入版本库；首次运行时按示例生成一份待填写。
+CONFIG_FILE="${AUTO_SYNC_CONFIG:-$SCRIPT_DIR/auto-sync.conf}"
+CONFIG_EXAMPLE="$(dirname "$CONFIG_FILE")/auto-sync.conf.example"
+if [ ! -f "$CONFIG_FILE" ]; then
+  if [ -f "$CONFIG_EXAMPLE" ]; then
+    cp "$CONFIG_EXAMPLE" "$CONFIG_FILE"
+    echo "$LOG_PREFIX: 已生成配置文件 $CONFIG_FILE，请填写其中的环境相关值后重新运行。" >&2
+  else
+    echo "$LOG_PREFIX ERROR: 配置文件 $CONFIG_FILE 与示例 $CONFIG_EXAMPLE 均不存在。" >&2
+  fi
+  exit 1
+fi
+# shellcheck source=auto-sync.conf
+. "$CONFIG_FILE"
+
+# 派生反代地址：上游路径确定后统一拼接，配置里只需提供路径片段
+WRITE_PROXY="${NETLIFY_PROXY}${WRITE_PROXY_PATH}"
+READ_PROXY="${NETLIFY_PROXY}${READ_PROXY_PATH}"
+API_PROXY="${NETLIFY_PROXY}${API_PROXY_PATH}"
 
 DO_PUBLISH=0
 DRY_RUN=0
@@ -138,13 +141,9 @@ done
 if [ -n "$GITHUB_TOKEN" ]; then
   # 命令行参数传入的 token（已设置，跳过文件读取）
   GITHUB_TOKEN_SRC="命令行参数（不建议）"
-elif [ -f ~/.github_token ]; then
-  GITHUB_TOKEN="$(cat ~/.github_token | tr -d ' \n\r')"
-  GITHUB_TOKEN_SRC="~/.github_token 文件"
-elif [ -n "$GITHUB_TOKEN" ]; then
-  # 这里 $GITHUB_TOKEN 是环境变量（上面没读到说明环境变量也没设）
-  GITHUB_TOKEN=""
-  GITHUB_TOKEN_SRC="未配置"
+elif [ -n "$GITHUB_TOKEN_FILE" ] && [ -f "$GITHUB_TOKEN_FILE" ]; then
+  GITHUB_TOKEN="$(cat "$GITHUB_TOKEN_FILE" | tr -d ' \n\r')"
+  GITHUB_TOKEN_SRC="$GITHUB_TOKEN_FILE 文件"
 else
   GITHUB_TOKEN_SRC="未配置"
 fi
@@ -167,12 +166,6 @@ if [ "$TEST_FULL" = "1" ]; then
 fi
 
 STATS_FILE="/tmp/auto-sync-stats.json"
-
-# ── 钉钉通知配置 ─────────────────────────────────────────────────────────────
-
-DINGTALK_PROXY_URL="http://127.0.0.1:5000/dingtalk/api/notify"
-ENABLE_DINGTALK_NOTIFY=1
-NOTIFY_TIMEOUT=5
 
 # ── 工具函数 ─────────────────────────────────────────────────────────────
 
@@ -626,6 +619,111 @@ git_ls_remote_with_proxy() {
   return 1
 }
 
+# ── 提交守卫 ─────────────────────────────────────────────────────────
+#
+# 状态文件记录上次运行时「上游 master 的提交 SHA」与「skip-list 内容指纹」。
+# 两者均未变化则跳过本轮补全扫描，避免无数据变更时空跑。
+#
+# skip-list 指纹覆盖过期移出：条目过了 skipUntil 后由 isSkipped() 从文件中
+# 移出，内容随之变化，指纹失配即触发补全。补全失败时不写入状态，下一轮
+# 照常重跑。显式运行模式（--force / --force-push / --test-* / --publish /
+# --dry-run）不走守卫，各自按原有语义执行。
+
+# 计算 skip-list 内容指纹；文件不存在时返回固定空指纹
+skip_list_fingerprint() {
+  local f="$HELPER_DIR/skip-list.json"
+  if [ -f "$f" ]; then
+    cksum "$f" 2>/dev/null | awk '{print $1 "-" $2}'
+  else
+    echo "absent"
+  fi
+}
+
+# 读取上游 master 的提交 SHA（复用代理链路）
+upstream_commit_sha() {
+  git_ls_remote_with_proxy "$UPSTREAM_BANGUMI_DATA" master 2>/dev/null \
+    | awk 'NR==1 {print $1}'
+}
+
+# 状态文件格式：两行，第一行为 commit SHA，第二行为 skip-list 指纹
+guard_state_read() {
+  GUARD_LAST_COMMIT=""
+  GUARD_LAST_FINGERPRINT=""
+  if [ -f "$GUARD_STATE_FILE" ]; then
+    GUARD_LAST_COMMIT="$(sed -n '1p' "$GUARD_STATE_FILE" 2>/dev/null)"
+    GUARD_LAST_FINGERPRINT="$(sed -n '2p' "$GUARD_STATE_FILE" 2>/dev/null)"
+  fi
+}
+
+guard_state_write() {
+  local commit="$1"
+  local fingerprint="$2"
+  printf '%s\n%s\n' "$commit" "$fingerprint" > "$GUARD_STATE_FILE" 2>/dev/null || true
+}
+
+# 判定是否跳过补全。结果写入 GUARD_SKIP（0=执行补全，1=跳过）
+decide_guard() {
+  GUARD_SKIP=0
+
+  if [ "$ENABLE_COMMIT_GUARD" != "1" ]; then
+    log "提交守卫已在配置中关闭。"
+    return 0
+  fi
+
+  # 显式模式按各自语义执行，不受守卫影响
+  if [ "$FORCE" = "1" ] || [ "$FORCE_PUSH" = "1" ] || [ "$TEST_COMMIT" = "1" ] \
+     || [ "$TEST_FULL" = "1" ] || [ "$DO_PUBLISH" = "1" ] || [ "$DRY_RUN" = "1" ]; then
+    log "显式运行模式，跳过守卫判定。"
+    return 0
+  fi
+
+  # 上游同步阶段带来了新提交：必须补全
+  if [ "$UPSTREAM_UPDATED" = "1" ]; then
+    log "上游有新提交，执行补全。"
+    return 0
+  fi
+
+  # 本地有未提交的数据改动：必须完成本轮提交流程
+  cd "$BANGUMI_DATA_DIR"
+  if ! git diff --quiet data/ 2>/dev/null || ! git diff --cached --quiet data/ 2>/dev/null; then
+    log "本地数据有未提交改动，执行补全。"
+    cd "$HELPER_DIR"
+    return 0
+  fi
+  # 本轮上游同步产生的本地提交需要走完推送阶段，不能在此结束
+  if [ -n "$(git log --oneline origin/master..HEAD 2>/dev/null)" ]; then
+    log "bangumi-data 有本地未推送提交，执行补全。"
+    cd "$HELPER_DIR"
+    return 0
+  fi
+  cd "$HELPER_DIR"
+
+  # helper 仓库有未推送提交（上游同步或上次推送失败遗留）时同样不能跳过
+  if [ -n "$(git log --oneline origin/master..HEAD 2>/dev/null)" ]; then
+    log "helper 有本地未推送提交，执行补全。"
+    return 0
+  fi
+
+  local current_commit fingerprint
+  current_commit=$(upstream_commit_sha)
+  fingerprint=$(skip_list_fingerprint)
+
+  # 取不到上游 SHA 时无法判定，保守执行
+  if [ -z "$current_commit" ]; then
+    log "无法取得上游提交 SHA，执行补全。"
+    return 0
+  fi
+
+  guard_state_read
+  if [ "$current_commit" = "$GUARD_LAST_COMMIT" ] \
+     && [ "$fingerprint" = "$GUARD_LAST_FINGERPRINT" ]; then
+    GUARD_SKIP=1
+    log "上游提交与 skip-list 均未变化，跳过补全扫描。"
+  else
+    log "上游提交或 skip-list 有变化，执行补全。"
+  fi
+}
+
 # 清理上一次运行遗留的未解决合并冲突
 cleanup_merge() {
   local repo_path="$1"
@@ -646,7 +744,7 @@ test_http_proxy() {
   # 用 git ls-remote 测试：通过代理访问 GitHub，5 秒超时
   if GIT_TERMINAL_PROMPT=0 git -c "http.proxy=$hp" \
         -c "http.sslVerify=false" \
-        ls-remote --heads https://github.com/wan0ge/bangumi-data.git 2>/dev/null \
+        ls-remote --heads "$ORIGIN_BANGUMI_DATA" 2>/dev/null \
         | head -1 | grep -q "refs/heads"; then
     return 0
   else
@@ -786,6 +884,16 @@ fi
 
 # ── 运行 fill-missing-ids.js 补全缺失字段 ────────────────────────────────────
 
+decide_guard
+
+if [ "$GUARD_SKIP" = "1" ]; then
+  # 无上游提交变化、无 skip-list 变化、无本地待提交数据时直接结束，
+  # 不产生提交、不推送、不发送钉钉通知
+  log "本轮无待处理内容，结束。"
+  rm -f "$STATS_FILE"
+  exit 0
+fi
+
 log "开始补全缺失的 season_id / video_sn..."
 cd "$BANGUMI_DATA_DIR"
 
@@ -797,6 +905,8 @@ fi
 
 if node "$HELPER_DIR/fill-missing-ids.js" --stats-file "$STATS_FILE"; then
   log "补全完成。"
+  # 补全成功后记录本轮状态；失败时不写，保证下一轮重跑
+  guard_state_write "$(upstream_commit_sha)" "$(skip_list_fingerprint)"
 else
   # 上游有更新时，即使补全失败也要继续发布（上游数据已有变化）
   if [ "$UPSTREAM_UPDATED" = "1" ]; then

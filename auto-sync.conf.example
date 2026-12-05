@@ -1,0 +1,110 @@
+#!/bin/sh
+# auto-sync.conf.example — auto-sync.sh 配置示例
+#
+# 首次运行 auto-sync.sh 时，若同目录没有 auto-sync.conf，脚本会复制本文件
+# 生成一份并退出。填写其中与环境相关的值后重新运行即可。
+#
+# 本文件只放配置值，不含业务流程。所有值均为占位示例，不含真实凭据或内网拓扑。
+# 加载顺序：脚本默认值 → auto-sync.conf → 命令行参数（优先级递增）。
+# 命令行 --user / --token / --http-proxy 会覆盖本文件中的对应项。
+#
+# 值的写法：KEY="value"。字符串用双引号包裹；逗号分隔的列表不要加空格。
+
+# ── 身份与凭据 ───────────────────────────────────────────────────────
+
+# GitHub 用户名，用于构造代理 URL 的 userinfo 段（Basic Authorization）
+# 与自有仓库的 insteadOf 前缀匹配。可用 --user 覆盖。
+GITHUB_USER="your-github-user"
+
+# 存放 GitHub token 的文件路径，文件内只写 token 本身，建议权限 600
+# 读取顺序：--token 参数 > 环境变量 GITHUB_TOKEN > 本文件 > git credential store
+# 留空则跳过文件读取，直接走环境变量或 credential store。
+GITHUB_TOKEN_FILE="$HOME/.github_token"
+
+# ── Netlify 边缘反代（URL 前缀整体替换形态）─────────────────────────
+#
+# 这类反代把目标 URL 的 GitHub 前缀整段替换为代理路径，例如：
+#   https://github.com/your-github-user/helper.git
+#     → https://your-site.netlify.app/gh-wan0ge/helper.git
+# 三个路径由 Netlify Edge Function 的 PROXY_CONFIG 定义，需与实际部署一致：
+#   /gh-wan0ge   → https://github.com/<自己的用户名>，自有仓库，读写
+#   /gh-upstream → https://github.com/bangumi-data，上游仓库，只读
+#   /gh-api      → https://api.github.com/repos/bangumi-data/bangumi-data
+# 写操作把凭据放进代理 URL 的 userinfo 段，由边缘函数原样转发给 GitHub。
+
+# 反代站点的根地址，不要带结尾斜杠
+NETLIFY_PROXY="https://your-site.netlify.app"
+
+# 三条反代路径，必须以 / 开头；与 NETLIFY_PROXY 拼接成完整代理地址
+WRITE_PROXY_PATH="/gh-wan0ge"
+READ_PROXY_PATH="/gh-upstream"
+API_PROXY_PATH="/gh-api"
+
+# 每条反代路径承接的 GitHub 源前缀，insteadOf 据此精确匹配：
+# 自有仓库前缀（以 / 结尾），对应 WRITE_PROXY_PATH
+WRITE_PROXY_PREFIX="https://github.com/your-github-user/"
+# 上游组织前缀（以 / 结尾），对应 READ_PROXY_PATH
+READ_PROXY_PREFIX="https://github.com/bangumi-data/"
+# GitHub API 仓库路径（不带结尾斜杠），对应 API_PROXY_PATH
+API_PROXY_PREFIX="https://api.github.com/repos/bangumi-data/bangumi-data"
+
+# ── 公共 GitHub 代理（把完整目标 URL 拼接在代理之后）───────────────
+#
+# 形态与上面的边缘反代不同：https://<代理>/https://github.com/<owner>/<repo>.git
+# 按逗号分隔顺序逐个尝试，可只填一个或留空跳过该层。
+# 这类服务不向 GitHub 转交 Authorization，写操作通常无法完成；
+# 读操作无需凭据即可受益，个别节点在透传认证时也可用于写。
+GITHUB_PROXIES="https://gh-proxy.org,https://hk.gh-proxy.org"
+
+# ── 局域网 HTTP 隧道代理 ────────────────────────────────────────────
+#
+# 逗号分隔的 http:// 或 socks5:// 地址，走 HTTP CONNECT 转发，
+# 凭据对隧道透明。脚本启动时逐个测连通性，不可达的节点从本轮剔除。
+# 留空则跳过该层。可用 --http-proxy 覆盖。
+HTTP_PROXY_LIST="http://192.168.1.1:8080,socks5://192.168.1.2:1080"
+
+# ── 仓库地址 ──────────────────────────────────────────────────────────
+#
+# 直接书写 GitHub 规范地址，不引用仓库里的 remote 别名。
+# remote URL 可能被写成嵌套代理形态，导致 insteadOf 前缀匹配不上，
+# 请求会退化为直连该失效节点。四个地址分别对应推送目标与同步来源。
+
+# 自有 bangumi-data 仓库，master 分支的推送目标
+ORIGIN_BANGUMI_DATA="https://github.com/your-github-user/bangumi-data.git"
+# 自有 helper 仓库，master 分支的推送目标
+ORIGIN_HELPER="https://github.com/your-github-user/helper.git"
+# 上游 bangumi-data 仓库，只读同步来源
+UPSTREAM_BANGUMI_DATA="https://github.com/bangumi-data/bangumi-data.git"
+# 上游 helper 仓库，只读同步来源
+UPSTREAM_HELPER="https://github.com/bangumi-data/helper.git"
+
+# ── 钉钉通知 ──────────────────────────────────────────────────────────
+#
+# 通知经本机 HTTP 服务转发到钉钉机器人，脚本不直接持有 webhook 令牌。
+# 仅在有实际数据提交或发生失败时发送；无变更的静默运行不发送。
+
+# 转发服务的完整 URL。本机部署时通常为 127.0.0.1 上的某个端口，
+# 路径由该转发服务定义。脚本向其 POST JSON：{title, text}。
+DINGTALK_PROXY_URL="http://127.0.0.1:5000/dingtalk/api/notify"
+
+# 是否启用通知：1 启用，0 关闭。关闭后所有通知调用均不产生网络请求。
+ENABLE_DINGTALK_NOTIFY=1
+
+# 单次通知请求的超时秒数。转发服务无响应时按该值放弃，
+# 避免卡住整个同步流程。建议 3-10。
+NOTIFY_TIMEOUT=5
+
+# ── 提交守卫 ──────────────────────────────────────────────────────────
+#
+# 守卫记录上次成功补全时的「上游 master 提交 SHA」与「skip-list 内容指纹」。
+# 两者都未变化、且没有未推送提交时，跳过本轮补全扫描以节省时间。
+# skip-list 中过期的条目被移出后文件内容变化，指纹随之变化，会触发重新补全。
+# --force / --force-push / --test-commit / --test-full / --publish / --dry-run
+# 不受守卫影响，各自按原有语义执行。
+
+# 是否启用守卫：1 启用，0 关闭（每轮都执行完整扫描）
+ENABLE_COMMIT_GUARD=1
+
+# 守卫状态文件路径，记录两行：上游 SHA 与 skip-list 指纹。
+# 每台设备各自维护，已加入 .gitignore，不要填入版本库内的共享路径。
+GUARD_STATE_FILE="$SCRIPT_DIR/.sync-guard-state"

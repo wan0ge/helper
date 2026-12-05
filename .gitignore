@@ -2,3 +2,9 @@ npm-debug.log*
 node_modules
 package-lock.json
 .idea/
+
+# 运行时状态与本机配置：每台设备各自维护，不进入版本库
+auto-sync.conf
+.sync-guard-state
+skip-list.json
+.test_version_counter
